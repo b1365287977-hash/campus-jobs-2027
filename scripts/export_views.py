@@ -253,13 +253,17 @@ def export_excel(conn: sqlite3.Connection, out_path: Path) -> None:
 
 
 def export_muse_supply(conn: sqlite3.Connection) -> dict[str, int]:
-    """生成专门喂给 Meta Muse Agent 自动网申投递的干净企业队列（剔除纯微信推文跳转，绑定对应简历与搜岗词）"""
+    """生成专门喂给 Meta Muse Agent (3路云浏览器并行网申 + 无网申邮件发送) 的双轨 Excel 与指令单"""
     MUSE_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    has_email_col = "hr_email" in cols
+    email_sel = "COALESCE(c.hr_email, '')" if has_email_col else "''"
+
     rows = conn.execute(
-        """
+        f"""
         SELECT c.company_key, c.tier, c.best_score, c.company_name, c.org_nature, c.industry,
                c.best_track, c.region_tag, c.cities, c.sample_roles, c.nearest_deadline,
-               c.min_days_left, c.official_portal, COALESCE(a.status, '未投递')
+               c.min_days_left, c.official_portal, COALESCE(a.status, '未投递'), {email_sel}
         FROM companies c
         LEFT JOIN applications a ON c.company_key = a.company_key
         WHERE c.tier IN ('S', 'A') AND COALESCE(a.status, '未投递') = '未投递'
@@ -267,11 +271,17 @@ def export_muse_supply(conn: sqlite3.Connection) -> dict[str, int]:
     ).fetchall()
 
     direct_web_queue = []
-    wechat_clue_queue = []
+    email_and_clue_queue = []
 
     for r in rows:
-        ats_type, ats_ease = classify_ats(r[12])
+        portal = r[12] or ""
+        hr_email = (r[14] or "").strip()
+        ats_type, ats_ease = classify_ats(portal)
         meta = TRACK_TO_MUSE_META.get(r[6], DEFAULT_MUSE_META)
+        resume_name = Path(meta["resume"]).name
+        first_role = meta["role_keywords"].split("/")[0].strip()
+        email_subject = f"应聘{first_role}-耿百川-上海第二工业大学-机械电子2027届硕士-19916922335"
+
         item = {
             "company_key": r[0],
             "tier": r[1],
@@ -287,31 +297,113 @@ def export_muse_supply(conn: sqlite3.Connection) -> dict[str, int]:
             "days_left": r[11],
             "ats_platform": ats_type,
             "ats_ease_score": ats_ease,
-            "direct_apply_url": r[12],
+            "direct_apply_url": portal,
+            "hr_email": hr_email,
+            "email_subject": email_subject,
             "search_role_keywords": meta["role_keywords"],
             "recommended_resume_path": meta["resume"],
-            "recommended_resume_name": Path(meta["resume"]).name,
+            "recommended_resume_name": resume_name,
             "status": r[13],
         }
-        if ats_ease >= 75:
+        if ats_ease >= 75 and not portal.startswith("mailto:"):
             direct_web_queue.append(item)
         else:
-            wechat_clue_queue.append(item)
+            email_and_clue_queue.append(item)
+        # 若既有网申官网，同时又有实证 HR 邮箱，也额外备份进邮件池方便双保险或补发
+        if hr_email and ats_ease >= 75 and not portal.startswith("mailto:"):
+            em_copy = dict(item)
+            em_copy["ats_platform"] = "实证HR校招邮箱(网申双保险/直发)"
+            email_and_clue_queue.append(em_copy)
 
-    # 排序优先级：1) 14天内即将截止 2) 长三角优先 3) 匹配分 + 网申系统易填度
-    def sort_key(x: dict) -> tuple:
+    def sort_web(x: dict) -> tuple:
         urgent = 0 if (x["days_left"] is not None and 0 <= x["days_left"] <= 14) else 1
         yrd = 0 if x["region_tag"] == "长三角优先" else 1
         return (urgent, yrd, -(x["match_score"] + x["ats_ease_score"] * 0.15))
 
-    direct_web_queue.sort(key=sort_key)
+    def sort_email(x: dict) -> tuple:
+        has_em = 0 if x["hr_email"] else 1
+        yrd = 0 if x["region_tag"] == "长三角优先" else 1
+        return (has_em, yrd, -x["match_score"])
 
-    # 1. 导出 CSV (供 Muse 直接读取表格执行批量网申)
-    csv_path = MUSE_EXPORT_DIR / "2_Muse高匹配官网直投企业总池_长三角优先.csv"
+    direct_web_queue.sort(key=sort_web)
+    email_and_clue_queue.sort(key=sort_email)
+
+    def write_muse_dual_workbook(out_xlsx: Path, web_slice: list[dict], email_slice: list[dict]) -> None:
+        wb = Workbook()
+        bf = Font(name="PingFang SC", size=10)
+        lf = Font(name="PingFang SC", size=10, color="1D4ED8", underline="single")
+
+        # Sheet 1: 3路云浏览器并行网申队列
+        ws_w = wb.active
+        ws_w.title = "1_三路云浏览器并行网申队列"
+        ws_w.append([
+            "并发批次号(3路一组)", "分配云浏览器", "梯度", "企业名称", "网申系统",
+            "官方网申直达URL", "优先搜索岗位词", "上传简历文件名",
+            "工作城市", "所属行业", "截止日期", "投递状态(Muse回写)", "实际投递岗位与回执备注"
+        ])
+        for idx, it in enumerate(web_slice):
+            batch_no = idx // 3 + 1
+            lane_no = idx % 3 + 1
+            ws_w.append([
+                f"第{batch_no:02d}批", f"云浏览器-{lane_no}", it["tier"], it["company_name"], it["ats_platform"],
+                it["direct_apply_url"], it["search_role_keywords"], it["recommended_resume_name"],
+                it["cities"], it["industry"], it["deadline"], "未投递", ""
+            ])
+            r_i = ws_w.max_row
+            for c_i in range(1, 14):
+                ws_w.cell(row=r_i, column=c_i).font = bf
+            if it["direct_apply_url"].startswith("http"):
+                uc = ws_w.cell(row=r_i, column=6)
+                uc.hyperlink = it["direct_apply_url"]
+                uc.font = lf
+        style_sheet(ws_w, [16, 13, 7, 24, 22, 38, 34, 32, 20, 18, 13, 16, 28])
+
+        # Sheet 2: 无独立网申 -> HR邮箱直发 / 进推文抓邮箱发送队列
+        ws_e = wb.create_sheet("2_邮件发送与无网申推文队列")
+        ws_e.append([
+            "序号", "邮件执行模式", "梯度", "企业名称", "HR投递邮箱(空则进推文提取)",
+            "参考推文/官网线索URL", "标准求职邮件主题", "附件简历文件名",
+            "工作城市", "所属行业", "在招岗位参考", "投递状态(Muse回写)", "发送回执备注"
+        ])
+        for idx, it in enumerate(email_slice, start=1):
+            mode = "📧 直接发邮件(已有实证邮箱)" if it["hr_email"] else "🔎 云浏览器开推文提邮箱/网申"
+            ref_url = "" if it["direct_apply_url"].startswith("mailto:") else it["direct_apply_url"]
+            ws_e.append([
+                idx, mode, it["tier"], it["company_name"], it["hr_email"],
+                ref_url, it["email_subject"], it["recommended_resume_name"],
+                it["cities"], it["industry"], it["open_roles_preview"], "未投递", ""
+            ])
+            r_i = ws_e.max_row
+            for c_i in range(1, 14):
+                ws_e.cell(row=r_i, column=c_i).font = bf
+            if ref_url.startswith("http"):
+                uc = ws_e.cell(row=r_i, column=6)
+                uc.hyperlink = ref_url
+                uc.font = lf
+        style_sheet(ws_e, [7, 24, 7, 24, 28, 36, 44, 32, 18, 18, 32, 16, 26])
+
+        wb.save(out_xlsx)
+
+    # 输出 A：单次实战轻量投递包（60家网申 = 20轮×3路并行 + 30家邮件投递，拖进 Muse 零卡顿！）
+    write_muse_dual_workbook(
+        MUSE_EXPORT_DIR / "1_Muse单次实战投递包_网申60家+邮件30家.xlsx",
+        direct_web_queue[:60],
+        email_and_clue_queue[:30],
+    )
+
+    # 输出 B：全量双轨储备总表
+    write_muse_dual_workbook(
+        MUSE_EXPORT_DIR / "2_Muse全量双轨储备总库_网申+邮件.xlsx",
+        direct_web_queue,
+        email_and_clue_queue[:1500],
+    )
+
+    # 输出 C：CSV + JSON (兼容脚本/表格直读)
+    csv_path = MUSE_EXPORT_DIR / "3_Muse高匹配官网直投企业总池_长三角优先.csv"
     csv_fields = [
         "priority_rank", "tier", "match_score", "company_name", "ats_platform",
-        "direct_apply_url", "search_role_keywords", "recommended_resume_path",
-        "cities", "industry", "org_nature", "deadline", "open_roles_preview", "status"
+        "direct_apply_url", "hr_email", "search_role_keywords", "recommended_resume_name",
+        "cities", "industry", "org_nature", "deadline", "status"
     ]
     with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=csv_fields)
@@ -321,54 +413,38 @@ def export_muse_supply(conn: sqlite3.Connection) -> dict[str, int]:
             row_out["priority_rank"] = idx
             writer.writerow(row_out)
 
-    # 2. 导出 JSON
-    json_path = MUSE_EXPORT_DIR / "3_Muse高匹配官网直投企业总池.json"
-    json_path.write_text(
-        json.dumps(
-            {
-                "generated_at": dt.datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S"),
-                "candidate": "耿百川 (2027届硕士 - 机械/电子信息)",
-                "direct_web_apply_count": len(direct_web_queue),
-                "companies": direct_web_queue,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-
-    # 3. 导出可直接全选复制粘贴给 Muse 的「今日优先投递 Top 30 批次指令单」
-    top30 = direct_web_queue[:30]
+    # 输出 D：专门契合「Muse 3路内置云浏览器并行网申 + 无网申自动发邮件 + Excel回写」的现成指令单
+    verified_email_cnt = sum(1 for x in email_and_clue_queue if x["hr_email"])
     md_lines = [
-        "# 🤖 Muse 自动网申投递任务单（今日最高优 Top 30 家直投企业）",
+        "# 🤖 发给 Muse 的「3路云浏览器并行网申 + 邮件发送」标准作业指令",
         "",
-        f"> **自动生成时间**：`{dt.datetime.now(BEIJING_TZ).strftime('%Y-%m-%d %H:%M')}` ｜ **官网可直投高匹配总库存**：**{len(direct_web_queue)} 家**（完整总表见同目录 `2_Muse高匹配官网直投企业总池_长三角优先.csv`）",
+        f"> **最新待投储备**：官网可直投高匹配企业 **{len(direct_web_queue)} 家** ｜ 邮件发送/推文寻邮队列 **{len(email_and_clue_queue)} 家**（其中已配好实证 HR 邮箱 **{verified_email_cnt} 家**）。",
         "",
-        "## 📋 直接复制下方框内指令发给 Muse 即可开投：",
+        "## 使用步骤（3 步闭环，永不重投）",
+        "1. 把本文件夹里的 **`1_Muse单次实战投递包_网申60家+邮件30家.xlsx`**（连同你的单页 PDF 简历，若 Muse 里已有简历则无需重传）发给 Muse；",
+        "2. 复制下方代码块里的指令发给 Muse；",
+        "3. Muse 投完这一批把更新好状态的 Excel 发回给你后，你只需把回传的 Excel 放进 **`Muse对账导入箱/`** 文件夹，双击 **`对账-导入Muse表格并生成下一批投递包.command`**，系统就会自动锁死已投企业并为你切出下一批全新的 90 家！",
         "",
         "```text",
-        "请帮我执行 2027 届校园招聘自动网申投递任务（候选人：耿百川，2027届硕士，机械/电子信息方向，优先城市：上海、苏州、杭州、无锡等长三角地区）。",
+        "我已上传《1_Muse单次实战投递包_网申60家+邮件30家.xlsx》。请你作为我的求职投递执行 Agent（候选人：耿百川，2027届硕士，上海第二工业大学，机械/电子信息方向，优先长三角城市），按以下双轨规则执行并实时更新 Excel 中的「投递状态(Muse回写)」和「实际投递岗位与回执备注」列：",
         "",
-        "【执行规则】",
-        "1. 依次访问下方企业官方校招网申直达链接（均为飞书招聘/Moka/北森/企业官网一手入口）。",
-        "2. 在每家企业校招页优先检索该行指定的「优先搜岗关键词」且工作地优先选长三角（上海/苏州/杭州/无锡/南京/常州/宁波等）。",
-        "3. 按照该行指定的「匹配简历文件」上传本地对应 PDF 简历并自动填写网申表单。",
-        "4. 若遇到图形验证码、短信登录或最终提交确认，请暂停提示我确认，不要跳过记录；每处理完一家请记录【企业名 - 投递岗位 - 状态(已投递/待验证码/无匹配岗)】汇总给我。",
+        "【轨一：Sheet 1（1_三路云浏览器并行网申队列）】",
+        "1. 请启用你的内置云浏览器按表中的「并发批次号（第01批～第20批，每批3家）」开启 3 个并行浏览器同步推进网申。",
+        "2. 打开每行的「官方网申直达URL」，在站内优先检索「优先搜索岗位词」且工作城市优先选上海/苏州/杭州/无锡/南京/常州/宁波等长三角城市。",
+        "3. 上传该行指定的「上传简历文件名」对应的 PDF 简历完成网申填表（若遇必须本人处理的短信/图形验证码请提醒我介入）。",
+        "4. 每完成一家，立即将表内状态更新为「已投递」（无匹配在招岗标「无匹配岗」，需验证码挂起标「待验证码」），并写明实际投递的岗位名。",
         "",
-        "【本批待投递企业清单（Top 30）】",
+        "【轨二：Sheet 2（2_邮件发送与无网申推文队列）】",
+        "1. 若「HR投递邮箱」列已有邮箱地址：请直接向该邮箱发送求职邮件，邮件主题严格使用该行的「标准求职邮件主题」，正文简明突出我 2027 届机械电子硕士在机器视觉/FAE系统集成/电气自动化方向的工程实践优势，并附上该行指定的「附件简历文件名」，发送后将状态标为「已发邮件」。",
+        "2. 若「HR投递邮箱」列为空：请用云浏览器打开「参考推文/官网线索URL」阅读招聘推文正文——若正文内有网申链接则直接网申，若正文提供的是投递邮箱则按上述规范直接发求职邮件，并在备注写明提取到的邮箱或入口。",
+        "",
+        "全部或分阶段执行完毕后，请把回写好状态的最新 Excel 文件导出发给我对账归档。",
+        "```",
+        "",
     ]
-    for idx, it in enumerate(top30, start=1):
-        md_lines.append(
-            f"{idx}. 【{it['company_name']}】({it['ats_platform']} | {it['industry']} | 城市:{it['cities'][:22]} | 截止:{it['deadline']})\n"
-            f"   - 网申直达: {it['direct_apply_url']}\n"
-            f"   - 优先搜岗词: {it['search_role_keywords']}\n"
-            f"   - 上传简历: {it['recommended_resume_path']}"
-        )
-    md_lines.append("```")
-    md_lines.append("")
-    (MUSE_EXPORT_DIR / "1_Muse直接复制指令_今日最高优Top30批.md").write_text("\n".join(md_lines), encoding="utf-8")
+    (MUSE_EXPORT_DIR / "0_发给Muse的三路并行网申+发邮件指令.md").write_text("\n".join(md_lines), encoding="utf-8")
 
-    return {"direct_web_count": len(direct_web_queue), "wechat_clue_count": len(wechat_clue_queue)}
+    return {"direct_web_count": len(direct_web_queue), "wechat_clue_count": len(email_and_clue_queue)}
 
 
 # 注意：使用 raw 字符串 r"""...""" 防止 Python 转义破坏 JS 字符串与正则字面量！
