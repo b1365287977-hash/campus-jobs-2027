@@ -870,7 +870,9 @@ def init_db(conn: sqlite3.Connection) -> None:
             sample_roles TEXT,
             first_seen_date TEXT,
             last_seen_date TEXT,
-            is_new_today INTEGER DEFAULT 0
+            is_new_today INTEGER DEFAULT 0,
+            hr_email TEXT DEFAULT '',
+            referral_code TEXT DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS recruitments (
@@ -908,11 +910,15 @@ def init_db(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS applications (
             company_key TEXT PRIMARY KEY,
             status TEXT DEFAULT '未投递',
-            applied_role TEXT,
-            resume_version TEXT,
-            applied_date TEXT,
-            notes TEXT,
-            updated_at TEXT
+            season_tag TEXT DEFAULT '',
+            applied_role TEXT DEFAULT '',
+            resume_version TEXT DEFAULT '',
+            applied_date TEXT DEFAULT '',
+            cooldown_until TEXT DEFAULT '',
+            reopen_on_spring INTEGER DEFAULT 1,
+            referral_code TEXT DEFAULT '',
+            notes TEXT DEFAULT '',
+            updated_at TEXT DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS wechat_articles (
@@ -937,7 +943,92 @@ def init_db(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    # 平滑升级既有 SQLite 表结构，绝不丢失历史字段
+    comp_cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    for col_name, col_def in [("hr_email", "TEXT DEFAULT ''"), ("referral_code", "TEXT DEFAULT ''")]:
+        if col_name not in comp_cols:
+            conn.execute(f"ALTER TABLE companies ADD COLUMN {col_name} {col_def}")
+
+    app_cols = {r[1] for r in conn.execute("PRAGMA table_info(applications)").fetchall()}
+    for col_name, col_def in [
+        ("season_tag", "TEXT DEFAULT ''"),
+        ("cooldown_until", "TEXT DEFAULT ''"),
+        ("reopen_on_spring", "INTEGER DEFAULT 1"),
+        ("referral_code", "TEXT DEFAULT ''"),
+    ]:
+        if col_name not in app_cols:
+            conn.execute(f"ALTER TABLE applications ADD COLUMN {col_name} {col_def}")
+
     conn.commit()
+
+
+SPRING_BATCH_RE = re.compile(r"(2027|27届).{0,10}(春招|春季|春补)|(春招|春季校园招聘|春季校招|春季补录|春补)")
+
+
+def auto_reopen_spring_applications(conn: sqlite3.Connection, today_str: str) -> int:
+    """
+    阶段性冷却与 2027 春招自动重开引擎：
+      - 秋招已投或秋招暂休的企业并非永久锁死（reopen_on_spring = 1）。
+      - 触发条件 A（任意日期实时触发）：采集器抓到了该企业晚于秋招投递日新发布的「2027春招/春季补录」在招公告；
+      - 触发条件 B（春招季到期触发）：当前日期 >= cooldown_until（默认 2027-02-15）且该企业在主库有最新活跃在招校招岗位。
+      满足任一条件即自动将状态切换为「🌸春招新开(可二刷)」，重新纳入 Muse 待投供给池！
+    """
+    cur = conn.cursor()
+    candidates = cur.execute(
+        """
+        SELECT a.company_key, a.status, a.applied_date, a.cooldown_until, a.notes
+        FROM applications a
+        WHERE COALESCE(a.reopen_on_spring, 1) = 1
+          AND a.status IN ('⏸️本季已投(27春招重开)', '⏳秋招暂休(蹲27春招)', '已投递')
+        """
+    ).fetchall()
+
+    unlocked = 0
+    now_iso = now_bj().strftime("%Y-%m-%d %H:%M:%S")
+
+    for ckey, st, app_date, cooldown_until, notes in candidates:
+        base_date = app_date if (app_date and app_date.startswith("202")) else "2026-12-31"
+        cd_date = cooldown_until if (cooldown_until and cooldown_until.startswith("202")) else "2027-02-15"
+
+        recs = cur.execute(
+            """
+            SELECT program_title, roles_text, publish_date, updated_at
+            FROM recruitments
+            WHERE company_key = ? AND is_active = 1
+            """,
+            (ckey,),
+        ).fetchall()
+        if not recs:
+            continue
+
+        spring_hit_title = ""
+        for p_title, r_text, pub_date, _ in recs:
+            blob = f"{p_title or ''} {r_text or ''}"
+            if SPRING_BATCH_RE.search(blob) and (pub_date or "") > base_date:
+                spring_hit_title = (p_title or r_text or "2027春招新批次")[:40]
+                break
+
+        season_expired_reopen = (
+            today_str >= cd_date
+            and any((r[2] or "") >= cd_date for r in recs)
+        )
+
+        if spring_hit_title or season_expired_reopen:
+            reason = f"检测到新发春招批次({spring_hit_title})" if spring_hit_title else f"春招季冷却期满({cd_date})且有新活跃岗"
+            new_note = f"[🌸{today_str}自动解锁:{reason}] {notes or ''}".strip()[:240]
+            cur.execute(
+                """
+                UPDATE applications
+                SET status = '🌸春招新开(可二刷)', updated_at = ?, notes = ?
+                WHERE company_key = ?
+                """,
+                (now_iso, new_note, ckey),
+            )
+            unlocked += 1
+
+    if unlocked:
+        conn.commit()
+    return unlocked
 
 
 def score_to_tier(score: int) -> str:
@@ -1142,12 +1233,35 @@ def main() -> int:
 
         cur.execute(
             """
-            INSERT OR REPLACE INTO companies (
+            INSERT INTO companies (
                 company_key, company_name, org_nature, industry, cities,
                 region_tag, official_portal, best_track, best_score, tier,
                 active_job_count, nearest_deadline, min_days_left, sources_csv,
                 sample_roles, first_seen_date, last_seen_date, is_new_today
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(company_key) DO UPDATE SET
+                company_name = excluded.company_name,
+                org_nature = excluded.org_nature,
+                industry = excluded.industry,
+                cities = excluded.cities,
+                region_tag = excluded.region_tag,
+                official_portal = CASE
+                    WHEN excluded.official_portal != '' AND excluded.official_portal NOT LIKE '%mp.weixin.qq.com%'
+                    THEN excluded.official_portal
+                    ELSE COALESCE(NULLIF(companies.official_portal, ''), excluded.official_portal)
+                END,
+                best_track = excluded.best_track,
+                best_score = MAX(companies.best_score, excluded.best_score),
+                tier = CASE WHEN MAX(companies.best_score, excluded.best_score) >= 78 THEN 'S'
+                            WHEN MAX(companies.best_score, excluded.best_score) >= 66 THEN 'A'
+                            ELSE excluded.tier END,
+                active_job_count = excluded.active_job_count,
+                nearest_deadline = excluded.nearest_deadline,
+                min_days_left = excluded.min_days_left,
+                sources_csv = excluded.sources_csv,
+                sample_roles = excluded.sample_roles,
+                last_seen_date = excluded.last_seen_date,
+                is_new_today = excluded.is_new_today
             """,
             (
                 ckey, best_name, org_nature, industry, cities_merged[:120],
@@ -1156,6 +1270,10 @@ def main() -> int:
                 " ｜ ".join(role_samples[:3])[:240], first_seen, today_str, is_new_comp,
             ),
         )
+
+    unlocked_spring_cnt = auto_reopen_spring_applications(conn, today_str)
+    if unlocked_spring_cnt:
+        print(f"🌸 检测到 2027 春招新批次，已自动将 {unlocked_spring_cnt} 家秋招阶段暂缓企业解锁为【🌸春招新开(可二刷)】！")
 
     active_comp_total = len(comp_groups)
     active_rec_total = len(active_rows)

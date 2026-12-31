@@ -32,10 +32,12 @@ def build_digest(conn: sqlite3.Connection) -> dict:
 
     top_new = conn.execute(
         """
-        SELECT tier, best_score, company_name, industry, cities, best_track, official_portal
-        FROM companies
-        WHERE is_new_today = 1 AND tier IN ('S', 'A')
-        ORDER BY CASE WHEN region_tag = '长三角优先' THEN 0 ELSE 1 END, best_score DESC
+        SELECT c.tier, c.best_score, c.company_name, c.industry, c.cities, c.best_track, c.official_portal
+        FROM companies c
+        LEFT JOIN applications a ON c.company_key = a.company_key
+        WHERE c.is_new_today = 1 AND c.tier IN ('S', 'A')
+          AND COALESCE(a.status, '未投递') IN ('未投递', '🌸春招新开(可二刷)')
+        ORDER BY CASE WHEN c.region_tag = '长三角优先' THEN 0 ELSE 1 END, c.best_score DESC
         LIMIT 15
         """
     ).fetchall()
@@ -43,10 +45,12 @@ def build_digest(conn: sqlite3.Connection) -> dict:
     if not top_new:
         top_new = conn.execute(
             """
-            SELECT tier, best_score, company_name, industry, cities, best_track, official_portal
-            FROM companies
-            WHERE tier IN ('S', 'A')
-            ORDER BY CASE WHEN region_tag = '长三角优先' THEN 0 ELSE 1 END, best_score DESC
+            SELECT c.tier, c.best_score, c.company_name, c.industry, c.cities, c.best_track, c.official_portal
+            FROM companies c
+            LEFT JOIN applications a ON c.company_key = a.company_key
+            WHERE c.tier IN ('S', 'A')
+              AND COALESCE(a.status, '未投递') IN ('未投递', '🌸春招新开(可二刷)')
+            ORDER BY CASE WHEN c.region_tag = '长三角优先' THEN 0 ELSE 1 END, c.best_score DESC
             LIMIT 12
             """
         ).fetchall()
@@ -54,12 +58,26 @@ def build_digest(conn: sqlite3.Connection) -> dict:
     else:
         is_fallback = False
 
+    spring_reopened = conn.execute(
+        """
+        SELECT c.company_name, c.industry, c.cities, c.official_portal, COALESCE(a.applied_role, '')
+        FROM applications a
+        JOIN companies c ON a.company_key = c.company_key
+        WHERE a.status = '🌸春招新开(可二刷)'
+        ORDER BY c.best_score DESC
+        LIMIT 10
+        """
+    ).fetchall()
+
     urgent = conn.execute(
         """
-        SELECT min_days_left, nearest_deadline, company_name, industry, cities, official_portal
-        FROM companies
-        WHERE min_days_left IS NOT NULL AND min_days_left >= 0 AND min_days_left <= 7 AND tier IN ('S', 'A', 'B')
-        ORDER BY min_days_left ASC, best_score DESC
+        SELECT c.min_days_left, c.nearest_deadline, c.company_name, c.industry, c.cities, c.official_portal
+        FROM companies c
+        LEFT JOIN applications a ON c.company_key = a.company_key
+        WHERE c.min_days_left IS NOT NULL AND c.min_days_left >= 0 AND c.min_days_left <= 7
+          AND c.tier IN ('S', 'A', 'B')
+          AND COALESCE(a.status, '未投递') IN ('未投递', '🌸春招新开(可二刷)')
+        ORDER BY c.min_days_left ASC, c.best_score DESC
         LIMIT 10
         """
     ).fetchall()
@@ -72,6 +90,7 @@ def build_digest(conn: sqlite3.Connection) -> dict:
         "new_today": log[4] if log else 0,
         "top_new": top_new,
         "is_fallback": is_fallback,
+        "spring_reopened": spring_reopened,
         "urgent": urgent,
     }
 
@@ -138,12 +157,21 @@ def send_email(d: dict, dashboard_url: str) -> None:
 
     dash_link = f"<p><a href='{dashboard_url}' style='background:#1d4ed8;color:#fff;padding:8px 14px;border-radius:6px;text-decoration:none;'>🌐 打开完整校招企业筛选看板</a></p>" if dashboard_url else ""
 
+    spring_html = ""
+    if d.get("spring_reopened"):
+        sp_items = "".join(
+            f"<li><b>{s[0]}</b>（{s[1]}｜{s[2][:18]}｜秋招曾投：{s[4][:24]}） <a href='{s[3]}'>春招二刷直投</a></li>"
+            for s in d["spring_reopened"]
+        )
+        spring_html = f"<h3>🌸 2027春招新批次自动解锁提醒（秋招曾投企业重开！）</h3><ul style='font-size:13px;line-height:1.7;color:#be185d;'>{sp_items}</ul>"
+
     html_body = f"""
     <div style="font-family:-apple-system,PingFang SC,sans-serif;max-width:860px;margin:0 auto;color:#0f172a;">
       <h2>📡 2027届校招企业情报自动日报（{d['run_time'][:16]}）</h2>
-      <p>当前数据库共收录 <b>{d['total_companies']}</b> 家在招企业（<b>{d['total_recs']}</b> 个批次），其中 S/A 级工科高匹配 <b>{d['sa_companies']}</b> 家，本次新增入库 <b>{d['new_today']}</b> 家。</p>
+      <p>当前数据库共收录 <b>{d['total_companies']}</b> 家在招企业（<b>{d['total_recs']}</b> 个批次），其中 S/A 级工科高匹配 <b>{d['sa_companies']}</b> 家，本次新增入库 <b>{d['new_today']}</b> 家（日报已自动过滤秋招阶段已投冷却中企业）。</p>
       {dash_link}
-      <h3>🔥 重点高匹配可投企业（长三角 & 工科优先）</h3>
+      {spring_html}
+      <h3>🔥 重点未投高匹配企业（长三角 & 工科优先）</h3>
       <table border="1" cellpadding="7" cellspacing="0" style="border-collapse:collapse;width:100%;border-color:#e2e8f0;font-size:13px;">
         <tr style="background:#f1f5f9;"><th>梯度</th><th>企业</th><th>行业</th><th>城市</th><th>命中赛道</th><th>投递</th></tr>
         {rows_html}
