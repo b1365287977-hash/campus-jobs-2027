@@ -34,6 +34,7 @@ jobs:
           XJRADAR_API_KEY: ${{ secrets.XJRADAR_API_KEY }}
         run: |
           python scripts/collect.py
+          python scripts/sync_muse_excel.py
           python scripts/export_views.py
 
       - name: 4. 自动把更新后的数据库、Excel 与看板写回仓库持久化
