@@ -1,0 +1,69 @@
+name: 2027校招企业情报库每日自动采集与看板发布
+
+on:
+  schedule:
+    # 每天北京时间 08:30 (UTC 00:30) 与 20:30 (UTC 12:30) 自动运行，电脑关机也照常采集！
+    - cron: "30 0,12 * * *"
+  workflow_dispatch: # 支持在 GitHub 页面手动点 "Run workflow" 立即触发
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "campus-collector-pages"
+  cancel-in-progress: false
+
+jobs:
+  collect-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 1. 拉取仓库历史数据库
+        uses: actions/checkout@v4
+
+      - name: 2. 安装 Python 3.12 与采集依赖
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - run: pip install -r requirements.txt
+
+      - name: 3. 多源并发抓取最新校招企业并更新 SQLite 数据库
+        env:
+          XJRADAR_API_KEY: ${{ secrets.XJRADAR_API_KEY }}
+        run: |
+          python scripts/collect.py
+          python scripts/export_views.py
+
+      - name: 4. 自动把更新后的数据库、Excel 与看板写回仓库持久化
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/campus_jobs.db exports/ docs/
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(data): 自动更新2027校招企业总库 $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')"
+            git push
+          else
+            echo "本次无数据变动，无需提交。"
+          fi
+
+      - name: 5. 推送每日新增高匹配企业日报（飞书 / 企微 / 邮箱，按需生效）
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          DASHBOARD_URL: ${{ secrets.DASHBOARD_URL || format('https://{0}.github.io/{1}/', github.repository_owner, github.event.repository.name) }}
+        run: python scripts/notify.py
+
+      - name: 6. 部署手机/电脑通用的在线筛选看板 (GitHub Pages)
+        uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./docs
+      - id: deployment
+        uses: actions/deploy-pages@v4
