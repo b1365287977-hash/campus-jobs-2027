@@ -2,15 +2,24 @@
 # -*- coding: utf-8 -*-
 """
 从 SQLite 核心数据库导出：
-  1. 交互式本地/云端通用校招看板网页: docs/index.html + docs/jobs_data.js (支持按行业/赛道/长三角/截止日秒筛 + 本地投递进度标记)
+  1. 交互式本地/云端通用校招看板网页: docs/index.html + docs/jobs_data.js
+     (内置「🤖 一键复制当前筛选企业为 Muse 自动投递指令」功能！)
   2. 多分表高亮 Excel 总库: exports/2027校招企业总库_自动更新.xlsx
+  3. Muse 专属自动投递供给池: exports/muse_supply/ (同步复制到外层「Muse自动投递供给池/」)
+     - 1_Muse直接复制指令_今日最高优Top30批.md
+     - 2_Muse高匹配官网直投企业总池_长三角优先.csv
+     - 3_Muse高匹配官网直投企业总池.json
 """
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import json
+import re
 import shutil
 import sqlite3
+import subprocess
+import tempfile
 from pathlib import Path
 
 from openpyxl import Workbook
@@ -21,9 +30,64 @@ ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = ROOT / "data" / "campus_jobs.db"
 DOCS_DIR = ROOT / "docs"
 EXPORTS_DIR = ROOT / "exports"
+MUSE_EXPORT_DIR = EXPORTS_DIR / "muse_supply"
 EXCEL_NAME = "2027校招企业总库_自动更新.xlsx"
 
 BEIJING_TZ = dt.timezone(dt.timedelta(hours=8))
+
+RESUME_BASE = "/Users/ggsmac/Desktop/简历AI"
+TRACK_TO_MUSE_META = {
+    "机器视觉与AI算法": {
+        "resume": f"{RESUME_BASE}/耿百川_视觉算法工程师_单页投递版.pdf",
+        "role_keywords": "机器视觉 / 视觉算法 / 图像处理 / CV / 算法工程师",
+    },
+    "FAE与技术支持/系统集成": {
+        "resume": f"{RESUME_BASE}/耿百川_视觉应用与FAE系统集成_2027届硕士.pdf",
+        "role_keywords": "FAE / 现场应用工程师 / 技术支持 / 系统集成 / 集成调试 / 售后工程师",
+    },
+    "电气自动化与机器人控制": {
+        "resume": f"{RESUME_BASE}/耿百川_电气自动化工程师_单页投递版.pdf",
+        "role_keywords": "电气工程师 / 自动化工程师 / 控制工程 / 机器人 / 设备工程师 / 机电",
+    },
+    "半导体与高端装备制造": {
+        "resume": f"{RESUME_BASE}/耿百川_电气自动化工程师_单页投递版.pdf",
+        "role_keywords": "设备工程师 / 工艺工程师 / 集成调试 / 电气自动化 / 机械结构 / FAE",
+    },
+    "质量/采购/供应链与产品": {
+        "resume": f"{RESUME_BASE}/耿百川_产品质量与采购_单页投递版.pdf",
+        "role_keywords": "质量工程师 / SQE / 采购工程师 / 供应链 / 计划员 / 产品助理",
+    },
+}
+DEFAULT_MUSE_META = {
+    "resume": f"{RESUME_BASE}/耿百川_通用综合简历_单页投递版.pdf",
+    "role_keywords": "研发工程师 / 技术支持 / 自动化 / 机械电子 / 管培生",
+}
+
+
+def classify_ats(url: str) -> tuple[str, int]:
+    """识别网申系统类型并给出 Muse 网页自动填表友好度权重 (越高越适合直接网申)"""
+    u = (url or "").lower()
+    if "jobs.feishu.cn" in u:
+        return "飞书招聘直申(极易填表)", 95
+    if "mokahr.com" in u:
+        return "Moka校招直申(标准易填)", 92
+    if ".zhiye.com" in u:
+        return "北森Beisen校招直申", 88
+    if "hotjob.cn" in u or "dayee.com" in u:
+        return "大易校招直申", 85
+    if "iguopin.com" in u:
+        return "国聘网官方直投", 82
+    if "ncss.cn" in u:
+        return "教育部24365直投", 80
+    if "bysjy.com.cn" in u or "91job.org.cn" in u:
+        return "高校就业网直投", 78
+    if "mp.weixin.qq.com" in u:
+        return "微信推文(需从正文进官网/邮箱)", 35
+    if "docs.qq.com" in u or "feishu.cn/base" in u or "wps.cn" in u:
+        return "在线收集表/文档", 60
+    if u.startswith("http"):
+        return "企业自建官方校招站", 86
+    return "未知入口", 20
 
 
 def style_sheet(ws, col_widths: list[int], freeze: str = "A2") -> None:
@@ -51,13 +115,12 @@ def export_excel(conn: sqlite3.Connection, out_path: Path) -> None:
     body_font = Font(name="PingFang SC", size=10)
     link_font = Font(name="PingFang SC", size=10, color="1D4ED8", underline="single")
 
-    # Sheet 1: S/A 级工科高匹配优先投递池
     ws1 = wb.active
     ws1.title = "1_工科高匹配优先投递池"
     headers1 = [
         "梯度", "匹配分", "企业名称", "企业性质", "所属行业", "最匹配岗位赛道",
         "地域标签", "工作城市", "代表在招岗位/批次", "最近截止日", "剩余天数",
-        "官方直投/网申入口", "多源交叉核验来源", "首次发现日期", "投递进度(可自行填写)"
+        "网申系统类型", "官方直投/网申入口", "推荐投递简历版本", "首次发现日期", "投递进度"
     ]
     ws1.append(headers1)
 
@@ -65,7 +128,7 @@ def export_excel(conn: sqlite3.Connection, out_path: Path) -> None:
         """
         SELECT c.tier, c.best_score, c.company_name, c.org_nature, c.industry, c.best_track,
                c.region_tag, c.cities, c.sample_roles, c.nearest_deadline, c.min_days_left,
-               c.official_portal, c.sources_csv, c.first_seen_date, COALESCE(a.status, '未投递')
+               c.official_portal, c.first_seen_date, COALESCE(a.status, '未投递')
         FROM companies c
         LEFT JOIN applications a ON c.company_key = a.company_key
         WHERE c.tier IN ('S', 'A')
@@ -77,7 +140,15 @@ def export_excel(conn: sqlite3.Connection, out_path: Path) -> None:
     ).fetchall()
 
     for r in rows_sa:
-        ws1.append(list(r))
+        ats_label, _ = classify_ats(r[11])
+        meta = TRACK_TO_MUSE_META.get(r[5], DEFAULT_MUSE_META)
+        resume_short = Path(meta["resume"]).name
+        row_vals = [
+            r[0], r[1], r[2], r[3], r[4], r[5],
+            r[6], r[7], r[8], r[9], r[10],
+            ats_label, r[11], resume_short, r[12], r[13]
+        ]
+        ws1.append(row_vals)
         row_idx = ws1.max_row
         fill = tier_fills.get(r[0])
         for col_idx in range(1, len(headers1) + 1):
@@ -86,14 +157,13 @@ def export_excel(conn: sqlite3.Connection, out_path: Path) -> None:
             c.alignment = Alignment(vertical="center", wrap_text=(col_idx in (8, 9)))
             if fill and col_idx <= 3:
                 c.fill = fill
-        url_cell = ws1.cell(row=row_idx, column=12)
+        url_cell = ws1.cell(row=row_idx, column=13)
         if r[11] and str(r[11]).startswith("http"):
             url_cell.hyperlink = str(r[11])
             url_cell.font = link_font
 
-    style_sheet(ws1, [7, 8, 24, 15, 20, 22, 12, 22, 42, 13, 10, 34, 26, 13, 16])
+    style_sheet(ws1, [7, 8, 24, 15, 20, 22, 12, 22, 42, 13, 10, 20, 36, 30, 13, 14])
 
-    # Sheet 2: 30天内即将截止预警
     ws2 = wb.create_sheet("2_30天内截止抢投预警")
     headers2 = [
         "剩余天数", "截止日期", "梯度", "匹配分", "企业名称", "企业性质", "所属行业",
@@ -103,7 +173,7 @@ def export_excel(conn: sqlite3.Connection, out_path: Path) -> None:
     rows_exp = conn.execute(
         """
         SELECT days_left, deadline,
-               CASE WHEN match_score >= 76 THEN 'S' WHEN match_score >= 62 THEN 'A' WHEN match_score >= 48 THEN 'B' ELSE 'C' END,
+               CASE WHEN match_score >= 78 THEN 'S' WHEN match_score >= 66 THEN 'A' WHEN match_score >= 50 THEN 'B' ELSE 'C' END,
                match_score, company_name, org_nature, industry, matched_track,
                cities, roles_text, apply_url, source_name
         FROM recruitments
@@ -125,9 +195,12 @@ def export_excel(conn: sqlite3.Connection, out_path: Path) -> None:
             uc.font = link_font
     style_sheet(ws2, [10, 13, 7, 8, 24, 14, 18, 20, 20, 42, 34, 22])
 
-    # Sheet 3: 全量在招校招企业主库
     ws3 = wb.create_sheet("3_全量在招校招企业总库")
-    ws3.append(headers1)
+    ws3.append([
+        "梯度", "匹配分", "企业名称", "企业性质", "所属行业", "最匹配岗位赛道",
+        "地域标签", "工作城市", "代表在招岗位/批次", "最近截止日", "剩余天数",
+        "官方直投/网申入口", "多源交叉核验来源", "首次发现日期", "投递进度"
+    ])
     rows_all = conn.execute(
         """
         SELECT c.tier, c.best_score, c.company_name, c.org_nature, c.industry, c.best_track,
@@ -147,7 +220,6 @@ def export_excel(conn: sqlite3.Connection, out_path: Path) -> None:
             uc.font = link_font
     style_sheet(ws3, [7, 8, 24, 15, 20, 22, 12, 22, 42, 13, 10, 34, 26, 13, 16])
 
-    # Sheet 4: 微信公众号校招推文汇总 (WeWe-RSS + 公开源微信公告)
     ws4 = wb.create_sheet("4_微信公众号校招推文库")
     headers4 = ["发布/收录日期", "公众号/来源主体", "相关企业", "推文标题/校招批次", "微信推文直达链接"]
     ws4.append(headers4)
@@ -168,7 +240,6 @@ def export_excel(conn: sqlite3.Connection, out_path: Path) -> None:
             uc.font = link_font
     style_sheet(ws4, [14, 24, 22, 46, 42])
 
-    # Sheet 5: 数据源采集运行日志
     ws5 = wb.create_sheet("5_数据源运行监控")
     ws5.append(["运行时间", "原始抓取条数", "独立在招企业数", "有效在招批次/岗位", "S+A级高匹配企业", "本次新增企业", "各源明细"])
     for r in conn.execute(
@@ -181,26 +252,148 @@ def export_excel(conn: sqlite3.Connection, out_path: Path) -> None:
     wb.save(out_path)
 
 
-DASHBOARD_HTML = """<!DOCTYPE html>
+def export_muse_supply(conn: sqlite3.Connection) -> dict[str, int]:
+    """生成专门喂给 Meta Muse Agent 自动网申投递的干净企业队列（剔除纯微信推文跳转，绑定对应简历与搜岗词）"""
+    MUSE_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    rows = conn.execute(
+        """
+        SELECT c.company_key, c.tier, c.best_score, c.company_name, c.org_nature, c.industry,
+               c.best_track, c.region_tag, c.cities, c.sample_roles, c.nearest_deadline,
+               c.min_days_left, c.official_portal, COALESCE(a.status, '未投递')
+        FROM companies c
+        LEFT JOIN applications a ON c.company_key = a.company_key
+        WHERE c.tier IN ('S', 'A') AND COALESCE(a.status, '未投递') = '未投递'
+        """
+    ).fetchall()
+
+    direct_web_queue = []
+    wechat_clue_queue = []
+
+    for r in rows:
+        ats_type, ats_ease = classify_ats(r[12])
+        meta = TRACK_TO_MUSE_META.get(r[6], DEFAULT_MUSE_META)
+        item = {
+            "company_key": r[0],
+            "tier": r[1],
+            "match_score": r[2],
+            "company_name": r[3],
+            "org_nature": r[4],
+            "industry": r[5],
+            "target_track": r[6],
+            "region_tag": r[7],
+            "cities": r[8],
+            "open_roles_preview": r[9],
+            "deadline": r[10] or "招满为止",
+            "days_left": r[11],
+            "ats_platform": ats_type,
+            "ats_ease_score": ats_ease,
+            "direct_apply_url": r[12],
+            "search_role_keywords": meta["role_keywords"],
+            "recommended_resume_path": meta["resume"],
+            "recommended_resume_name": Path(meta["resume"]).name,
+            "status": r[13],
+        }
+        if ats_ease >= 75:
+            direct_web_queue.append(item)
+        else:
+            wechat_clue_queue.append(item)
+
+    # 排序优先级：1) 14天内即将截止 2) 长三角优先 3) 匹配分 + 网申系统易填度
+    def sort_key(x: dict) -> tuple:
+        urgent = 0 if (x["days_left"] is not None and 0 <= x["days_left"] <= 14) else 1
+        yrd = 0 if x["region_tag"] == "长三角优先" else 1
+        return (urgent, yrd, -(x["match_score"] + x["ats_ease_score"] * 0.15))
+
+    direct_web_queue.sort(key=sort_key)
+
+    # 1. 导出 CSV (供 Muse 直接读取表格执行批量网申)
+    csv_path = MUSE_EXPORT_DIR / "2_Muse高匹配官网直投企业总池_长三角优先.csv"
+    csv_fields = [
+        "priority_rank", "tier", "match_score", "company_name", "ats_platform",
+        "direct_apply_url", "search_role_keywords", "recommended_resume_path",
+        "cities", "industry", "org_nature", "deadline", "open_roles_preview", "status"
+    ]
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=csv_fields)
+        writer.writeheader()
+        for idx, it in enumerate(direct_web_queue, start=1):
+            row_out = {k: it.get(k, "") for k in csv_fields}
+            row_out["priority_rank"] = idx
+            writer.writerow(row_out)
+
+    # 2. 导出 JSON
+    json_path = MUSE_EXPORT_DIR / "3_Muse高匹配官网直投企业总池.json"
+    json_path.write_text(
+        json.dumps(
+            {
+                "generated_at": dt.datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+                "candidate": "耿百川 (2027届硕士 - 机械/电子信息)",
+                "direct_web_apply_count": len(direct_web_queue),
+                "companies": direct_web_queue,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # 3. 导出可直接全选复制粘贴给 Muse 的「今日优先投递 Top 30 批次指令单」
+    top30 = direct_web_queue[:30]
+    md_lines = [
+        "# 🤖 Muse 自动网申投递任务单（今日最高优 Top 30 家直投企业）",
+        "",
+        f"> **自动生成时间**：`{dt.datetime.now(BEIJING_TZ).strftime('%Y-%m-%d %H:%M')}` ｜ **官网可直投高匹配总库存**：**{len(direct_web_queue)} 家**（完整总表见同目录 `2_Muse高匹配官网直投企业总池_长三角优先.csv`）",
+        "",
+        "## 📋 直接复制下方框内指令发给 Muse 即可开投：",
+        "",
+        "```text",
+        "请帮我执行 2027 届校园招聘自动网申投递任务（候选人：耿百川，2027届硕士，机械/电子信息方向，优先城市：上海、苏州、杭州、无锡等长三角地区）。",
+        "",
+        "【执行规则】",
+        "1. 依次访问下方企业官方校招网申直达链接（均为飞书招聘/Moka/北森/企业官网一手入口）。",
+        "2. 在每家企业校招页优先检索该行指定的「优先搜岗关键词」且工作地优先选长三角（上海/苏州/杭州/无锡/南京/常州/宁波等）。",
+        "3. 按照该行指定的「匹配简历文件」上传本地对应 PDF 简历并自动填写网申表单。",
+        "4. 若遇到图形验证码、短信登录或最终提交确认，请暂停提示我确认，不要跳过记录；每处理完一家请记录【企业名 - 投递岗位 - 状态(已投递/待验证码/无匹配岗)】汇总给我。",
+        "",
+        "【本批待投递企业清单（Top 30）】",
+    ]
+    for idx, it in enumerate(top30, start=1):
+        md_lines.append(
+            f"{idx}. 【{it['company_name']}】({it['ats_platform']} | {it['industry']} | 城市:{it['cities'][:22]} | 截止:{it['deadline']})\n"
+            f"   - 网申直达: {it['direct_apply_url']}\n"
+            f"   - 优先搜岗词: {it['search_role_keywords']}\n"
+            f"   - 上传简历: {it['recommended_resume_path']}"
+        )
+    md_lines.append("```")
+    md_lines.append("")
+    (MUSE_EXPORT_DIR / "1_Muse直接复制指令_今日最高优Top30批.md").write_text("\n".join(md_lines), encoding="utf-8")
+
+    return {"direct_web_count": len(direct_web_queue), "wechat_clue_count": len(wechat_clue_queue)}
+
+
+# 注意：使用 raw 字符串 r"""...""" 防止 Python 转义破坏 JS 字符串与正则字面量！
+DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>2027届校招企业情报总库 · 持续自动更新工作台</title>
+<title>2027届校招企业情报总库 · Muse自动投递供给工作台</title>
 <style>
   :root {
     --bg: #f8fafc; --card: #ffffff; --text: #0f172a; --muted: #64748b;
     --border: #e2e8f0; --primary: #1d4ed8; --primary-soft: #eff6ff;
     --green: #15803d; --green-bg: #dcfce7; --amber: #b45309; --amber-bg: #fef3c7;
-    --red: #b91c1c; --red-bg: #fee2e2;
+    --red: #b91c1c; --red-bg: #fee2e2; --purple: #6d28d9; --purple-bg: #f3e8ff;
   }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); }
-  .wrap { max-width: 1380px; margin: 0 auto; padding: 20px 18px 60px; }
+  .wrap { max-width: 1400px; margin: 0 auto; padding: 20px 18px 60px; }
   .hero { background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%); color: #fff; border-radius: 16px; padding: 22px 26px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; box-shadow: 0 10px 25px rgba(15,23,42,0.12); }
   .hero h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; }
   .hero p { margin: 0; font-size: 13px; color: #cbd5e1; }
   .hero-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn-muse { background: #10b981; color: #fff; border: none; border-radius: 8px; padding: 8px 14px; font-size: 13px; font-weight: 700; cursor: pointer; box-shadow: 0 4px 12px rgba(16,185,129,0.35); }
+  .btn-muse:hover { background: #059669; }
   .btn-ghost { background: rgba(255,255,255,0.14); color: #fff; border: 1px solid rgba(255,255,255,0.24); border-radius: 8px; padding: 7px 12px; font-size: 12px; cursor: pointer; text-decoration: none; }
   .btn-ghost:hover { background: rgba(255,255,255,0.24); }
   .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin: 16px 0; }
@@ -211,8 +404,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
   .tab { border: 1px solid var(--border); background: #fff; color: var(--text); border-radius: 999px; padding: 6px 14px; font-size: 13px; cursor: pointer; font-weight: 500; }
   .tab.active { background: var(--primary); color: #fff; border-color: var(--primary); }
-  .filters { display: grid; grid-template-columns: 2fr repeat(4, 1fr); gap: 10px; }
-  @media (max-width: 920px) { .filters { grid-template-columns: 1fr 1fr; } }
+  .filters { display: grid; grid-template-columns: 2fr repeat(5, 1fr); gap: 10px; }
+  @media (max-width: 1024px) { .filters { grid-template-columns: 1fr 1fr; } }
   input, select { width: 100%; padding: 8px 11px; border: 1px solid var(--border); border-radius: 8px; font-size: 13px; background: #fff; }
   .table-wrap { overflow-x: auto; background: var(--card); border: 1px solid var(--border); border-radius: 14px; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -225,14 +418,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .b-B { background: #f1f5f9; color: #475569; }
   .b-C { background: #f8fafc; color: #94a3b8; }
   .b-yr { background: #ecfeff; color: #0e7490; }
+  .b-ats { background: var(--purple-bg); color: var(--purple); }
   .b-urg { background: var(--red-bg); color: var(--red); }
   .b-new { background: var(--amber-bg); color: var(--amber); }
   .comp-name { font-weight: 700; font-size: 14px; color: #0f172a; margin-bottom: 4px; }
-  .roles { color: #334155; max-width: 340px; line-height: 1.45; }
+  .roles { color: #334155; max-width: 330px; line-height: 1.45; }
   .sub { font-size: 11px; color: var(--muted); margin-top: 3px; }
   .apply-btn { display: inline-block; background: var(--primary); color: #fff; text-decoration: none; padding: 5px 11px; border-radius: 7px; font-size: 12px; font-weight: 600; white-space: nowrap; }
   .apply-btn:hover { background: #1e40af; }
-  .wx-link { display: inline-block; margin-top: 4px; font-size: 11px; color: #059669; text-decoration: none; }
   .pager { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; font-size: 13px; color: var(--muted); }
   .status-sel { padding: 4px 6px; font-size: 12px; border-radius: 6px; width: auto; }
   .src-bar { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
@@ -242,12 +435,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <div class="wrap">
   <div class="hero">
     <div>
-      <h1>📡 2027届校招企业情报总库（工科 & 长三角增强版）</h1>
+      <h1>📡 2027届校招企业情报总库 · Muse自动投递供给池</h1>
       <p id="metaLine">正在加载数据库快照...</p>
     </div>
     <div class="hero-actions">
-      <button class="btn-ghost" onclick="exportProgress()">💾 导出我的投递标记(CSV)</button>
-      <label class="btn-ghost">📂 导入标记<input type="file" accept=".json,.csv" style="display:none" onchange="importProgress(event)"/></label>
+      <button class="btn-muse" onclick="copyMuseBatch(20)">🤖 一键复制当前前20家给 Muse 投递</button>
+      <button class="btn-ghost" onclick="downloadMuseCsv()">📥 导出当前筛选为 Muse 投递表(CSV)</button>
+      <button class="btn-ghost" onclick="exportProgress()">💾 备份我的投递状态</button>
+      <label class="btn-ghost">📂 恢复状态<input type="file" accept=".json,.csv" style="display:none" onchange="importProgress(event)"/></label>
     </div>
   </div>
 
@@ -255,24 +450,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   <div class="panel">
     <div class="tabs" id="viewTabs">
-      <button class="tab active" data-tab="sa">🔥 S+A级工科高匹配</button>
+      <button class="tab active" data-tab="muse">🤖 Muse官网可直投优先池</button>
+      <button class="tab" data-tab="sa">🔥 S+A级工科高匹配</button>
       <button class="tab" data-tab="yrd">📍 长三角在招企业</button>
       <button class="tab" data-tab="urgent">⏰ 21天内截止预警</button>
-      <button class="tab" data-tab="new">🆕 本次新发现企业</button>
       <button class="tab" data-tab="all">🏢 全量在招企业总库</button>
       <button class="tab" data-tab="wx">📱 微信公众号校招流</button>
-      <button class="tab" data-tab="applied">✅ 我的投递台账</button>
+      <button class="tab" data-tab="applied">✅ 已交由Muse/已投递台账</button>
     </div>
     <div class="filters" id="filterBar">
-      <input type="text" id="qInput" placeholder="🔍 搜企业名称 / 岗位(如: 视觉、FAE、自动化、半导体、采购) / 城市 / 来源..." oninput="resetAndRender()" />
+      <input type="text" id="qInput" placeholder="🔍 搜企业名称 / 岗位(视觉、FAE、自动化、半导体、采购) / 城市 / 网申系统..." oninput="resetAndRender()" />
+      <select id="atsSel" onchange="resetAndRender()"><option value="">全部网申系统(ATS)</option></select>
       <select id="trackSel" onchange="resetAndRender()"><option value="">全部岗位赛道</option></select>
       <select id="indSel" onchange="resetAndRender()"><option value="">全部行业领域</option></select>
       <select id="natSel" onchange="resetAndRender()"><option value="">全部企业性质</option></select>
       <select id="statusFilter" onchange="resetAndRender()">
         <option value="">全部投递状态</option>
         <option value="未投递">仅看未投递</option>
-        <option value="待投递">⭐ 待投递收藏</option>
-        <option value="已投递">✅ 已投递</option>
+        <option value="已交Muse投递">🤖 已交Muse投递</option>
+        <option value="已投递">✅ 已投递完成</option>
         <option value="笔试/面试中">🎯 笔试/面试中</option>
         <option value="已拿Offer">🏆 已拿Offer</option>
       </select>
@@ -302,9 +498,10 @@ let appMap = {};
 try { appMap = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}"); } catch(e) {}
 
 const D = window.CAMPUS_DB_SNAPSHOT || { meta: {}, companies: [], wechat: [] };
-let currentTab = "sa";
+let currentTab = "muse";
 let page = 1;
 const PAGE_SIZE = 50;
+let lastFilteredList = [];
 
 function getStatus(ckey) { return appMap[ckey] || "未投递"; }
 function setStatus(ckey, val) {
@@ -314,6 +511,7 @@ function setStatus(ckey, val) {
 }
 
 function initFilters() {
+  const atsList = [...new Set(D.companies.map(c => c.ats).filter(Boolean))];
   const tracks = [...new Set(D.companies.map(c => c.track).filter(Boolean))];
   const inds = [...new Set(D.companies.map(c => c.ind).filter(Boolean))];
   const nats = [...new Set(D.companies.map(c => c.nat).filter(Boolean))];
@@ -321,7 +519,7 @@ function initFilters() {
     const el = document.getElementById(id);
     arr.sort().forEach(v => { const o = document.createElement("option"); o.value = v; o.textContent = v; el.appendChild(o); });
   };
-  fill("trackSel", tracks); fill("indSel", inds); fill("natSel", nats);
+  fill("atsSel", atsList); fill("trackSel", tracks); fill("indSel", inds); fill("natSel", nats);
 
   document.querySelectorAll("#viewTabs .tab").forEach(btn => {
     btn.addEventListener("click", () => {
@@ -334,7 +532,7 @@ function initFilters() {
   });
 
   document.getElementById("metaLine").textContent =
-    `最近自动采集更新：${D.meta.updated_at || "-"}（北京时间）｜ 多源交叉去重后共收录 ${D.meta.total_companies || 0} 家在招企业 / ${D.meta.total_recruitments || 0} 个有效批次`;
+    `最近自动更新：${D.meta.updated_at || "-"}（北京时间）｜ 共收录 ${D.meta.total_companies || 0} 家在招企业（其中 Muse 官网可直投高匹配池 ${D.meta.muse_direct_count || 0} 家）`;
 
   const sb = document.getElementById("srcBar");
   (D.meta.sources || []).forEach(s => {
@@ -347,12 +545,12 @@ function initFilters() {
 function renderStats() {
   const appliedCnt = Object.values(appMap).filter(v => v !== "未投递" && v !== "忽略").length;
   const cards = [
-    { num: D.meta.total_companies || 0, lbl: "在招校招企业总数" },
-    { num: D.meta.sa_companies || 0, lbl: "🔥 S+A级工科高匹配企业" },
+    { num: D.meta.muse_direct_count || 0, lbl: "🤖 Muse可直投高匹配企业" },
+    { num: D.meta.total_companies || 0, lbl: "🏢 在招校招企业总数" },
+    { num: D.meta.sa_companies || 0, lbl: "🔥 S+A级工科对口企业" },
     { num: D.meta.yrd_companies || 0, lbl: "📍 长三角设岗企业" },
     { num: D.meta.urgent_companies || 0, lbl: "⏰ 21天内截止企业" },
-    { num: D.meta.wechat_count || 0, lbl: "📱 微信公众号校招线索" },
-    { num: appliedCnt, lbl: "✅ 我已标记跟进/投递" }
+    { num: appliedCnt, lbl: "✅ 已交Muse / 已投递数" }
   ];
   document.getElementById("statsGrid").innerHTML = cards.map(c =>
     `<div class="stat"><div class="num">${c.num}</div><div class="lbl">${c.lbl}</div></div>`
@@ -364,6 +562,37 @@ function changePage(delta) { page = Math.max(1, page + delta); render(); }
 
 function esc(s) {
   return String(s || "").replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+}
+
+function getFilteredCompanies() {
+  const q = document.getElementById("qInput").value.trim().toLowerCase();
+  const ats = document.getElementById("atsSel").value;
+  const trk = document.getElementById("trackSel").value;
+  const ind = document.getElementById("indSel").value;
+  const nat = document.getElementById("natSel").value;
+  const stF = document.getElementById("statusFilter").value;
+
+  let list = D.companies.filter(c => {
+    const st = getStatus(c.k);
+    if (currentTab === "muse" && (!c.direct || (c.tier !== "S" && c.tier !== "A") || st !== "未投递")) return false;
+    if (currentTab === "sa" && c.tier !== "S" && c.tier !== "A") return false;
+    if (currentTab === "yrd" && c.reg !== "长三角优先") return false;
+    if (currentTab === "urgent" && (c.days === null || c.days < 0 || c.days > 21)) return false;
+    if (currentTab === "applied" && st === "未投递") return false;
+    if (currentTab !== "applied" && st === "忽略") return false;
+    if (ats && c.ats !== ats) return false;
+    if (trk && c.track !== trk) return false;
+    if (ind && c.ind !== ind) return false;
+    if (nat && c.nat !== nat) return false;
+    if (stF && st !== stF) return false;
+    if (q && !`${c.name} ${c.ind} ${c.nat} ${c.cities} ${c.roles} ${c.src} ${c.track} ${c.ats}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  if (currentTab === "urgent") {
+    list.sort((a, b) => (a.days ?? 999) - (b.days ?? 999) || b.score - a.score);
+  }
+  return list;
 }
 
 function render() {
@@ -393,46 +622,23 @@ function render() {
   }
 
   thead.innerHTML = `<tr>
-    <th>匹配度</th><th>企业与行业性质</th><th>工作城市</th><th>在招岗位 / 校招项目</th>
-    <th>截止预警</th><th>官网网申</th><th>我的投递状态</th>
+    <th>匹配度</th><th>企业与网申系统</th><th>工作城市</th><th>在招岗位 & Muse推荐简历</th>
+    <th>截止预警</th><th>官网网申</th><th>投递状态</th>
   </tr>`;
 
-  const trk = document.getElementById("trackSel").value;
-  const ind = document.getElementById("indSel").value;
-  const nat = document.getElementById("natSel").value;
-  const stF = document.getElementById("statusFilter").value;
-
-  let list = D.companies.filter(c => {
-    const st = getStatus(c.k);
-    if (currentTab === "sa" && c.tier !== "S" && c.tier !== "A") return false;
-    if (currentTab === "yrd" && c.reg !== "长三角优先") return false;
-    if (currentTab === "urgent" && (c.days === null || c.days < 0 || c.days > 21)) return false;
-    if (currentTab === "new" && !c.isNew) return false;
-    if (currentTab === "applied" && st === "未投递") return false;
-    if (currentTab !== "applied" && st === "忽略") return false;
-    if (trk && c.track !== trk) return false;
-    if (ind && c.ind !== ind) return false;
-    if (nat && c.nat !== nat) return false;
-    if (stF && st !== stF) return false;
-    if (q && !`${c.name} ${c.ind} ${c.nat} ${c.cities} ${c.roles} ${c.src} ${c.track}`.toLowerCase().includes(q)) return false;
-    return true;
-  });
-
-  if (currentTab === "urgent") {
-    list.sort((a, b) => (a.days ?? 999) - (b.days ?? 999) || b.score - a.score);
-  }
-
+  const list = getFilteredCompanies();
+  lastFilteredList = list;
   const total = list.length;
   const maxP = Math.max(1, Math.ceil(total / PAGE_SIZE));
   if (page > maxP) page = maxP;
   const slice = list.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
-  const opts = ["未投递", "待投递", "已投递", "笔试/面试中", "已拿Offer", "忽略"];
+  const opts = ["未投递", "已交Muse投递", "已投递", "笔试/面试中", "已拿Offer", "忽略"];
   tbody.innerHTML = slice.map(c => {
     const st = getStatus(c.k);
     const dlBadge = (c.days !== null && c.days <= 14)
       ? `<span class="badge b-urg">🔥 剩${c.days}天 (${esc(c.dl)})</span>`
-      : (c.dl ? `<span>${esc(c.dl)}</span>` : `<span class="sub">招满为止/详见官网</span>`);
+      : (c.dl ? `<span>${esc(c.dl)}</span>` : `<span class="sub">招满为止</span>`);
     return `<tr>
       <td style="white-space:nowrap">
         <span class="badge b-${c.tier}">${c.tier}级 · ${c.score}分</span>
@@ -440,21 +646,22 @@ function render() {
       </td>
       <td>
         <div class="comp-name">${esc(c.name)}</div>
+        <span class="badge b-ats">${esc(c.ats)}</span>
         <span class="badge b-B">${esc(c.nat)}</span>
         <span class="badge b-A">${esc(c.ind)}</span>
-        <div class="sub">赛道: ${esc(c.track)}</div>
       </td>
-      <td style="max-width:170px">
+      <td style="max-width:165px">
         ${c.reg === '长三角优先' ? '<span class="badge b-yr">长三角</span><br/>' : ''}
         <span>${esc(c.cities)}</span>
       </td>
       <td>
         <div class="roles">${esc(c.roles)}</div>
-        <div class="sub">来源: ${esc(c.src)} (${c.cnt}条记录)</div>
+        <div class="sub">📄 推荐简历: <b>${esc(c.res)}</b></div>
+        <div class="sub">🎯 搜岗词: ${esc(c.kws)}</div>
       </td>
       <td style="white-space:nowrap">${dlBadge}</td>
       <td style="white-space:nowrap">
-        <a class="apply-btn" href="${esc(c.url)}" target="_blank" rel="noopener">直达投递 →</a>
+        <a class="apply-btn" href="${esc(c.url)}" target="_blank" rel="noopener">直达网申 →</a>
       </td>
       <td>
         <select class="status-sel" onchange="setStatus('${esc(c.k)}', this.value)">
@@ -467,17 +674,54 @@ function render() {
   document.getElementById("pageInfo").textContent = `当前筛选共 ${total} 家企业 ｜ 第 ${page} / ${maxP} 页（每页 ${PAGE_SIZE} 家）`;
 }
 
+function copyMuseBatch(n) {
+  const batch = (lastFilteredList || []).filter(c => getStatus(c.k) === "未投递").slice(0, n);
+  if (!batch.length) { alert("当前筛选列表下没有未投递企业！"); return; }
+  const lines = [
+    `请帮我执行以下 ${batch.length} 家 2027 届校园招聘官网自动网申投递任务（候选人：耿百川，2027届硕士，机械/电子信息，优先选上海/苏州/杭州/无锡等长三角城市岗位）：`,
+    `规则：依次打开每家企业的「网申直达链接」，检索对应的「优先搜岗词」，上传指定的本地 PDF 简历填写网申；若遇登录验证码或提交前最终确认请提醒我，并汇总每家投递结果。`,
+    ``
+  ];
+  batch.forEach((c, i) => {
+    lines.push(`${i+1}. 【${c.name}】(${c.ats} | ${c.ind} | 城市:${c.cities} | 截止:${c.dl || '招满为止'})`);
+    lines.push(`   - 网申直达: ${c.url}`);
+    lines.push(`   - 优先搜岗词: ${c.kws}`);
+    lines.push(`   - 上传简历: /Users/ggsmac/Desktop/简历AI/${c.res}`);
+  });
+  navigator.clipboard.writeText(lines.join("\n")).then(() => {
+    if (confirm(`✅ 已将前 ${batch.length} 家企业的 Muse 完整投递指令复制到剪贴板！\n直接去 Muse 粘贴即可开投。\n\n是否顺便把这 ${batch.length} 家标记为「🤖 已交Muse投递」（下次复制自动跳过它们）？`)) {
+      batch.forEach(c => { appMap[c.k] = "已交Muse投递"; });
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(appMap));
+      renderStats(); render();
+    }
+  });
+}
+
+function downloadMuseCsv() {
+  const list = lastFilteredList || [];
+  const rows = [["序号","梯度","匹配分","企业名称","网申系统","网申直达URL","优先搜岗词","推荐本地简历路径","工作城市","行业","截止日期","当前状态"]];
+  list.forEach((c, i) => {
+    rows.push([i+1, c.tier, c.score, c.name, c.ats, c.url, c.kws, `/Users/ggsmac/Desktop/简历AI/${c.res}`, c.cities, c.ind, c.dl || "招满为止", getStatus(c.k)]);
+  });
+  const csv = "\uFEFF" + rows.map(r => r.map(x => `"${String(x ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `Muse待投递企业清单_${list.length}家_${new Date().toISOString().slice(0,10)}.csv`;
+  a.click();
+}
+
 function exportProgress() {
   const rows = [["企业Key","企业名称","当前状态","官网链接"]];
   D.companies.forEach(c => {
     const st = getStatus(c.k);
     if (st !== "未投递") rows.push([c.k, c.name, st, c.url]);
   });
-  const csv = "\uFEFF" + rows.map(r => r.map(x => `"${String(x||"").replace(/"/g,'""')}"`).join(",")).join("\n");
+  const csv = "\uFEFF" + rows.map(r => r.map(x => `"${String(x ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = `我的2027校招投递进度_${new Date().toISOString().slice(0,10)}.csv`;
+  a.download = `我的2027校招投递状态备份_${new Date().toISOString().slice(0,10)}.csv`;
   a.click();
 }
 
@@ -486,14 +730,14 @@ function importProgress(ev) {
   if (!f) return;
   const reader = new FileReader();
   reader.onload = () => {
-    const txt = reader.result;
+    const txt = reader.result || "";
     txt.split(/\r?\n/).slice(1).forEach(line => {
       const cols = line.split(",").map(s => s.replace(/^"|"$/g, ""));
       if (cols[0] && cols[2]) appMap[cols[0]] = cols[2];
     });
     localStorage.setItem(STORAGE_KEY, JSON.stringify(appMap));
     renderStats(); render();
-    alert("投递标记已恢复！");
+    alert("投递状态已恢复！");
   };
   reader.readAsText(f);
 }
@@ -507,7 +751,7 @@ render();
 """
 
 
-def export_web_dashboard(conn: sqlite3.Connection) -> None:
+def export_web_dashboard(conn: sqlite3.Connection, muse_stats: dict[str, int]) -> None:
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
     log_row = conn.execute(
         "SELECT run_time, active_companies, active_recruitments, high_match_companies, new_companies_today, source_stats_json FROM run_logs ORDER BY id DESC LIMIT 1"
@@ -540,6 +784,33 @@ def export_web_dashboard(conn: sqlite3.Connection) -> None:
         """
     ).fetchall()
 
+    comp_list = []
+    for r in companies_rows:
+        ats_label, ats_ease = classify_ats(r[6])
+        meta = TRACK_TO_MUSE_META.get(r[7], DEFAULT_MUSE_META)
+        comp_list.append({
+            "k": r[0],
+            "name": r[1],
+            "nat": r[2],
+            "ind": r[3],
+            "cities": r[4],
+            "reg": r[5],
+            "url": r[6],
+            "track": r[7],
+            "score": r[8],
+            "tier": r[9],
+            "cnt": r[10],
+            "dl": r[11],
+            "days": r[12],
+            "src": r[13],
+            "roles": r[14],
+            "isNew": bool(r[15]),
+            "ats": ats_label,
+            "direct": ats_ease >= 75,
+            "res": Path(meta["resume"]).name,
+            "kws": meta["role_keywords"],
+        })
+
     payload = {
         "meta": {
             "updated_at": log_row[0] if log_row else dt.datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S"),
@@ -550,29 +821,10 @@ def export_web_dashboard(conn: sqlite3.Connection) -> None:
             "yrd_companies": yrd_cnt,
             "urgent_companies": urg_cnt,
             "wechat_count": len(wx_rows),
+            "muse_direct_count": muse_stats.get("direct_web_count", 0),
             "sources": json.loads(log_row[5]) if (log_row and log_row[5]) else [],
         },
-        "companies": [
-            {
-                "k": r[0],
-                "name": r[1],
-                "nat": r[2],
-                "ind": r[3],
-                "cities": r[4],
-                "reg": r[5],
-                "url": r[6],
-                "track": r[7],
-                "score": r[8],
-                "tier": r[9],
-                "cnt": r[10],
-                "dl": r[11],
-                "days": r[12],
-                "src": r[13],
-                "roles": r[14],
-                "isNew": bool(r[15]),
-            }
-            for r in companies_rows
-        ],
+        "companies": comp_list,
         "wechat": [
             {"date": r[0], "mp": r[1], "comp": r[2], "title": r[3], "url": r[4]}
             for r in wx_rows
@@ -581,7 +833,23 @@ def export_web_dashboard(conn: sqlite3.Connection) -> None:
 
     js_content = "window.CAMPUS_DB_SNAPSHOT = " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + ";\n"
     (DOCS_DIR / "jobs_data.js").write_text(js_content, encoding="utf-8")
-    (DOCS_DIR / "index.html").write_text(DASHBOARD_HTML, encoding="utf-8")
+    html_file = DOCS_DIR / "index.html"
+    html_file.write_text(DASHBOARD_HTML, encoding="utf-8")
+
+    # 自检内嵌 JS 语法，彻底杜绝前端白屏
+    m = re.findall(r"<script>([\s\S]*?)</script>", DASHBOARD_HTML)
+    if m:
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+            tf.write(m[-1])
+            tmp_js = Path(tf.name)
+        try:
+            chk = subprocess.run(["node", "--check", str(tmp_js)], capture_output=True, text=True)
+            if chk.returncode != 0:
+                raise RuntimeError(f"Dashboard JS syntax check failed: {chk.stderr}")
+        except FileNotFoundError:
+            pass
+        finally:
+            tmp_js.unlink(missing_ok=True)
 
 
 def main() -> int:
@@ -591,16 +859,21 @@ def main() -> int:
     conn = sqlite3.connect(DB_PATH)
     excel_out = EXPORTS_DIR / EXCEL_NAME
     export_excel(conn, excel_out)
-    export_web_dashboard(conn)
+    muse_stats = export_muse_supply(conn)
+    export_web_dashboard(conn, muse_stats)
     conn.close()
 
-    # 若位于本地「校招企业数据库系统/campus-cloud-collector」目录，同步复制一份 Excel 到外层方便随时打开
     outer_dir = ROOT.parent
     if outer_dir.name == "校招企业数据库系统":
         shutil.copy2(excel_out, outer_dir / EXCEL_NAME)
+        outer_muse = outer_dir / "Muse自动投递供给池"
+        if outer_muse.exists():
+            shutil.rmtree(outer_muse)
+        shutil.copytree(MUSE_EXPORT_DIR, outer_muse)
 
     print(f"📊 已导出 Excel 总库: {excel_out}")
-    print(f"🌐 已生成交互式网页看板: {DOCS_DIR / 'index.html'}")
+    print(f"🤖 已导出 Muse 自动投递供给池 ({muse_stats['direct_web_count']} 家官网可直投高匹配企业): {MUSE_EXPORT_DIR}")
+    print(f"🌐 已生成并校验交互式网页看板: {DOCS_DIR / 'index.html'}")
     return 0
 
 
