@@ -124,7 +124,8 @@ def send_email(d: dict, dashboard_url: str) -> None:
     smtp_host = os.environ.get("SMTP_HOST", "").strip()
     if not smtp_host:
         smtp_host = "smtp.163.com" if "@163.com" in smtp_user else "smtp.qq.com"
-    smtp_port = int(os.environ.get("SMTP_PORT", "465"))
+    smtp_port_raw = os.environ.get("SMTP_PORT", "").strip()
+    smtp_port = int(smtp_port_raw) if smtp_port_raw else 465
 
     rows_html = "".join(
         f"<tr><td><b>{r[0]} ({r[1]})</b></td><td><b>{r[2]}</b></td><td>{r[3]}</td><td>{r[4][:20]}</td><td>{r[5]}</td><td><a href='{r[6]}'>直达网申</a></td></tr>"
